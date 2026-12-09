@@ -7,14 +7,8 @@ Runs on the **Roman Research Nexus** only: the HiPS tiles are in a non-public S3
 
 ## Usage
 
-Put `rgb_mosaic_nexus.py` next to `mosaic_rgb_nexus.ipynb` and run the notebook:
+Run the notebook `mosaic_rgb_nexus.ipynb`:
 
-```python
-from rgb_mosaic_nexus import show_mosaic
-
-view = show_mosaic(balance="rainbow", target="268.150208 -29.1110", fov=1.0)
-```
-
-Color balances: `rainbow`, `pairs`, `wavelength`, `infrared`. Other options: `help(show_mosaic)`.
+Color balance options: `rainbow`, `pairs`, `wavelength`, `infrared`. Other options: `help(show_mosaic)`.
 
 Requires `boto3`, `astropy`, `ipywidgets`, `anywidget`, and `pysiaf` (for the GBTDS footprint overlay).
