@@ -7,13 +7,14 @@ The processing behind mosaic_rgb_nexus.ipynb. Put this file in the same director
 
 Nothing is regenerated. The six single-filter HiPS made by the mosaic_f*_all_detectors.ipynb notebooks are
 loaded as separate Aladin Lite image layers. Each layer is drawn in one color, and the browser adds the layers
-together. The HiPS are stored in S3 at HIPS_S3, which the Nexus does not mount. The kernel reads the tiles with
-boto3 and passes them to the browser through a small web server behind the Nexus jupyter-server-proxy.
+together. The HiPS are stored on the Nexus under HIPS_DIR (an s3:// prefix also works, read with boto3). The
+kernel reads the tiles and passes them to the browser through a small web server behind the Nexus
+jupyter-server-proxy.
 
 show_mosaic does four things:
   1. works out the starting cuts of each filter from its tiles (cached per kernel, so later calls are quick),
   2. starts the tile server (one per kernel, reused by later calls),
-  3. uses pySIAF to work out the Roman GBTDS autumn-season footprints (optional),
+  3. uses pySIAF to work out the Roman GBTDS autumn- and spring-season footprints (optional),
   4. shows the viewer with show/hide, cut and stretch controls, and returns the view so it can be moved from Python.
 
 After editing this file, restart the kernel (or importlib.reload the module) for the changes to take effect.
@@ -27,14 +28,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import unquote, urlsplit
 
-import boto3
 import ipywidgets
 import numpy as np
 import requests
 import traitlets
 from astropy.io import fits
-from botocore.config import Config
-from botocore.exceptions import ClientError
 from IPython.display import display
 
 try:
@@ -48,8 +46,8 @@ except ImportError:
 # Defaults (each can be overridden with a show_mosaic keyword)
 # ---------------------------------------------------------------------------------------------------------------
 
-# Holds <filter>/hips for each filter (f062 ... f213)
-HIPS_S3 = "s3://smdc-rom-com-ops/rrn-ops/skterry/bulge_tiles"
+# Holds <filter>/hips for each filter (f062 ... f213): a directory on the Nexus, or an s3://bucket/prefix
+HIPS_DIR = "/mnt/roman-science/rges-pit/mosaic/bulge_tiles"
 
 # Color balance: filter -> (red, green, blue) weight, bluest filter first. Each column is scaled
 # so it sums to 1 over the filters, so a source with the mosaic's average color comes out white.
@@ -70,49 +68,37 @@ BALANCES = {
 
 TARGET = "268.150208 -29.1110"      # RA Dec in degrees
 
-# Roman GBTDS footprints: the six autumn-season fields, 18 WFI detectors each, from pySIAF.
-# Pointings and roll are the final_decision layout in 6Fields_display_footprints.ipynb.
-GBTDS_FIELDS = {                    # name: (l, b) of the WFI_CEN reference point, Galactic degrees
+# Roman GBTDS footprints: the six fields of each season, 18 WFI detectors each, from pySIAF.
+# Pointings are the final GBTDS pointing table; rolls as in 6Fields_display_footprints.ipynb.
+GBTDS_FIELDS = {                    # autumn (fall) season. name: (l, b) of the WFI_CEN reference point, Galactic degrees
     "GC": (-0.094883, -0.2213068),
-    "F1": (-0.417948 - 0.15, -1.4),
-    "F2": (-0.008974 - 0.15, -1.4),
-    "F3": (0.400000 - 0.15, -1.4),
-    "F4": (0.808974 - 0.15, -1.4),
-    "": (1.217948 - 0.15, -1.4),
+    "F1": (-0.4679, -1.4),
+    "F2": (-0.0590, -1.4),
+    "F3": (0.3500, -1.4),
+    "F4": (0.7590, -1.4),
+    "F5": (1.1679, -1.4),
 }
 GBTDS_PA = 270.6                    # telescope position angle of the autumn season, degrees
+# Spring season: not just the autumn layout turned by 180 deg, every center is also 0.15 deg further on in l.
+GBTDS_FIELDS_SPRING = {             # name: (l, b) of the WFI_CEN reference point, Galactic degrees
+    "GC": (0.0551174, -0.2213068),
+    "F1": (-0.3179, -1.4),
+    "F2": (0.0910, -1.4),
+    "F3": (0.5000, -1.4),
+    "F4": (0.9090, -1.4),
+    "F5": (1.3179, -1.4),
+}
+GBTDS_PA_SPRING = 90.6              # telescope position angle of the spring season, degrees
 
 CONTENT_TYPES = {".fits": "application/fits", ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp"}
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Reading the HiPS from S3
+# Reading the HiPS (from a directory, or from S3)
 # ---------------------------------------------------------------------------------------------------------------
 
-class S3HiPS:
-    """The HiPS directories under one S3 prefix, e.g. s3://bucket/path/bulge_tiles."""
-
-    def __init__(self, url):
-        self.url = url
-        self.bucket, _, self.prefix = url.removeprefix("s3://").strip("/").partition("/")
-        # One client is enough (boto3 clients are thread-safe); the tile server reads many tiles at once
-        self.client = boto3.client("s3", config=Config(max_pool_connections=64,
-                                                       retries={"max_attempts": 5, "mode": "adaptive"}))
-
-    def read(self, key):
-        """Bytes of <url>/key, e.g. key = "f062/hips/properties", or None if there is no such object."""
-        try:
-            return self.client.get_object(Bucket=self.bucket, Key=f"{self.prefix}/{key}")["Body"].read()
-        except ClientError as err:
-            if err.response["Error"]["Code"] in ("NoSuchKey", "404"):
-                return None
-            raise
-
-    def list_keys(self, sub):
-        """Keys (relative to url) of every object under <url>/sub."""
-        pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket,
-                                                                      Prefix=f"{self.prefix}/{sub}")
-        return [obj["Key"][len(self.prefix) + 1:] for page in pages for obj in page.get("Contents", [])]
+class HiPSStore:
+    """The HiPS directories under one root. Subclasses give read(key) and list_keys(sub)."""
 
     def properties(self, filt):
         """The HiPS properties file of one filter as a dict, or None if it is missing."""
@@ -135,10 +121,62 @@ class S3HiPS:
         return values[np.isfinite(values)]   # pixels with no data are NaN
 
 
+class LocalHiPS(HiPSStore):
+    """The HiPS directories under one directory, e.g. /mnt/roman-science/rges-pit/mosaic/bulge_tiles."""
+
+    def __init__(self, url):
+        self.url = url
+        self.root = os.path.abspath(url)
+        if not os.path.isdir(self.root):
+            raise FileNotFoundError(f"No directory {self.root}: pass hips_dir= the folder holding f062/hips etc.")
+
+    def read(self, key):
+        """Bytes of <url>/key, e.g. key = "f062/hips/properties", or None if there is no such file."""
+        try:
+            with open(os.path.join(self.root, key), "rb") as f:
+                return f.read()
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return None
+
+    def list_keys(self, sub):
+        """Paths (relative to url) of every file under <url>/sub."""
+        top = os.path.join(self.root, sub)
+        return [os.path.relpath(os.path.join(d, f), self.root) for d, _, files in os.walk(top) for f in files]
+
+
+class S3HiPS(HiPSStore):
+    """The HiPS directories under one S3 prefix, e.g. s3://bucket/path/bulge_tiles."""
+
+    def __init__(self, url):
+        import boto3
+        from botocore.config import Config
+        self.url = url
+        self.bucket, _, self.prefix = url.removeprefix("s3://").strip("/").partition("/")
+        # One client is enough (boto3 clients are thread-safe); the tile server reads many tiles at once
+        self.client = boto3.client("s3", config=Config(max_pool_connections=64,
+                                                       retries={"max_attempts": 5, "mode": "adaptive"}))
+
+    def read(self, key):
+        """Bytes of <url>/key, e.g. key = "f062/hips/properties", or None if there is no such object."""
+        from botocore.exceptions import ClientError
+        try:
+            return self.client.get_object(Bucket=self.bucket, Key=f"{self.prefix}/{key}")["Body"].read()
+        except ClientError as err:
+            if err.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                return None
+            raise
+
+    def list_keys(self, sub):
+        """Keys (relative to url) of every object under <url>/sub."""
+        pages = self.client.get_paginator("list_objects_v2").paginate(Bucket=self.bucket,
+                                                                      Prefix=f"{self.prefix}/{sub}")
+        return [obj["Key"][len(self.prefix) + 1:] for page in pages for obj in page.get("Contents", [])]
+
+
 @lru_cache
-def s3_hips(url=HIPS_S3):
-    """One S3HiPS per prefix for the whole kernel."""
-    return S3HiPS(url)
+def hips_store(url=HIPS_DIR):
+    """One store per HiPS root for the whole kernel: S3HiPS for an s3:// prefix, LocalHiPS for a directory."""
+    return S3HiPS(url) if url.startswith("s3://") else LocalHiPS(url)
 
 
 def read_all_properties(store, filters):
@@ -149,7 +187,7 @@ def read_all_properties(store, filters):
         props = store.properties(filt)
         if props is None:
             raise FileNotFoundError(f"No {store.url}/{filt}/hips/properties: "
-                                    "that HiPS is missing or incomplete in S3")
+                                    "that HiPS is missing or incomplete")
         properties[filt] = props
     return properties
 
@@ -168,7 +206,7 @@ def balance_colors(weights):
 @lru_cache
 def sky_and_mean(url, filt, max_order, n_sky_tiles, sky_percentile, mean_order):
     """(sky level, mosaic mean) of one filter. Cached: reading the tiles takes a while."""
-    store = s3_hips(url)
+    store = hips_store(url)
     sky = np.percentile(store.tile_values(filt, max_order, n_sky_tiles), sky_percentile)
     mean = store.tile_values(filt, mean_order).mean()
     return float(sky), float(mean)
@@ -191,14 +229,14 @@ def starting_cuts(store, properties, sky_percentile=25, white=15, n_sky_tiles=20
 # Tile server
 # ---------------------------------------------------------------------------------------------------------------
 # The kernel runs on a Nexus server, not on the computer with the browser, so the browser cannot reach a server
-# on the kernel's 127.0.0.1 directly, and it cannot read the S3 bucket either. This server fetches each tile from
-# S3 when Aladin Lite asks for it, and the browser reaches it through the Nexus jupyter-server-proxy at
+# on the kernel's 127.0.0.1 directly, and it cannot read the tile directory either. This server reads each tile
+# when Aladin Lite asks for it, and the browser reaches it through the Nexus jupyter-server-proxy at
 # <notebook base>/proxy/<port>/, as in nexus_hips.py. One server covers all six HiPS. It stops when the kernel does.
 
 def make_handler(store):
     """A request handler that answers GET /<key> with the object <store.url>/<key>."""
 
-    class S3TileHandler(BaseHTTPRequestHandler):
+    class TileHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"   # keeps connections open; every reply has a Content-Length
 
         def do_GET(self):
@@ -208,8 +246,8 @@ def make_handler(store):
                 return
             try:
                 body = store.read(key)
-            except Exception as err:        # S3 refused or failed: Aladin Lite treats it as a missing tile
-                self.send_error(502, f"S3: {type(err).__name__}")
+            except Exception as err:        # read refused or failed: Aladin Lite treats it as a missing tile
+                self.send_error(502, f"read: {type(err).__name__}")
                 return
             if body is None:                # outside the mosaic: Hipsgen made no tile there
                 self.send_error(404)
@@ -226,13 +264,13 @@ def make_handler(store):
         def log_message(self, format, *args):
             pass
 
-    return S3TileHandler
+    return TileHandler
 
 
 @lru_cache
-def tile_server_port(url=HIPS_S3):
-    """Port of the kernel's tile server for one S3 prefix, started on the first call."""
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(s3_hips(url)))
+def tile_server_port(url=HIPS_DIR):
+    """Port of the kernel's tile server for one HiPS root, started on the first call."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(hips_store(url)))
     server.daemon_threads = True
     Thread(target=server.serve_forever, daemon=True).start()
     return server.server_address[1]
@@ -251,8 +289,10 @@ def proxy_urls(port, filters, notebook_base=None):
 # GBTDS footprints
 # ---------------------------------------------------------------------------------------------------------------
 
-def gbtds_footprints(fields=None, pa=GBTDS_PA, color="white", line_width=0.5):
-    """One dict per field (name, ra, dec, color, line_width, chips = 18 lists of [ra, dec] corners).
+def gbtds_footprints(fields=None, pa=GBTDS_PA, color="white", line_width=0.5, season="autumn"):
+    """One dict per field (season, name, ra, dec, color, line_width, chips = 18 lists of [ra, dec] corners).
+
+    season is "autumn" or "spring": the viewer draws each season as its own overlay with its own checkbox.
 
     As in 6Fields_display_footprints.ipynb: an attitude matrix puts the WFI_CEN reference point on the field
     center at roll pa, and the corners of each WFIxx_FULL aperture are taken from the ideal frame to the sky."""
@@ -280,10 +320,10 @@ def gbtds_footprints(fields=None, pa=GBTDS_PA, color="white", line_width=0.5):
             y = [getattr(aperture, f"YIdlVert{k}") for k in range(1, 5)]
             ra, dec = aperture.idl_to_sky(np.array(x), np.array(y))
             chips.append([[float(r), float(d)] for r, d in zip(ra, dec)])
-        footprints.append({"name": name, "ra": center.ra.deg, "dec": center.dec.deg, "color": color,
-                           "line_width": line_width, "chips": chips})
-        print(f"{name}: l {l:+.4f} b {b:+.4f} -> RA {center.ra.deg:.5f} Dec {center.dec.deg:+.5f}, "
-              f"{len(chips)} detectors")
+        footprints.append({"season": season, "name": name, "ra": center.ra.deg, "dec": center.dec.deg,
+                           "color": color, "line_width": line_width, "chips": chips})
+        print(f"  {season} {name}: l {l:+.4f} b {b:+.4f} PA {pa:.1f} -> RA {center.ra.deg:.5f} "
+              f"Dec {center.dec.deg:+.5f}, {len(chips)} detectors")
     return footprints
 
 
@@ -331,21 +371,33 @@ async function render({ model, el }) {
     cooFrame: "ICRS",
     backgroundColor: "rgb(0, 0, 0)",
     log: false,
+    showReticle: model.get("show_reticle"),
     showCooGridControl: true,
+    // Gear menu: coordinate-grid color, crosshair show/hide, color and size, background color
+    showSettingsControl: true,
   });
   // A colormap running from black to the channel color
   channels.forEach((c, i) => aladin.addColormap(cmapName(i), ["#000000", c.color]));
 
-  // GBTDS footprints: one overlay of detector outlines (no labels or center marks). It is made once and
-  // refilled, so the footprints can be changed from Python without adding layers.
-  const footprintOverlay = A.graphicOverlay({ name: "GBTDS footprints" });
-  aladin.addOverlay(footprintOverlay);
-  const showFootprints = () => (model.get("show_footprints") ? footprintOverlay.show() : footprintOverlay.hide());
+  // GBTDS footprints: one overlay of detector outlines per season (no labels or center marks), each with
+  // its own show/hide trait. They are made once and refilled, so the footprints can be changed from Python
+  // without adding layers.
+  const seasonTraits = { autumn: "show_footprints", spring: "show_spring_footprints" };
+  const footprintOverlays = {};
+  Object.keys(seasonTraits).forEach((season) => {
+    footprintOverlays[season] = A.graphicOverlay({ name: `GBTDS ${season} footprints` });
+    aladin.addOverlay(footprintOverlays[season]);
+  });
+  const showFootprints = () =>
+    Object.entries(seasonTraits).forEach(([season, trait]) =>
+      model.get(trait) ? footprintOverlays[season].show() : footprintOverlays[season].hide());
   const drawFootprints = () => {
-    footprintOverlay.removeAll();
-    model.get("footprints").forEach((field) =>
+    Object.values(footprintOverlays).forEach((overlay) => overlay.removeAll());
+    model.get("footprints").forEach((field) => {
+      const footprintOverlay = footprintOverlays[field.season || "autumn"];
       field.chips.forEach((corners) =>
-        footprintOverlay.add(A.polygon(corners, { color: field.color, lineWidth: field.line_width }))));
+        footprintOverlay.add(A.polygon(corners, { color: field.color, lineWidth: field.line_width })));
+    });
     showFootprints();
   };
 
@@ -368,10 +420,21 @@ async function render({ model, el }) {
     // Options are set after the layer exists: an opacity of 0 passed to A.HiPS() is read as 1
     updateLayers();
   };
-  const moveView = () => {
-    aladin.gotoObject(model.get("target"));
-    aladin.setFoV(model.get("fov"));
+  const moveView = () => aladin.gotoObject(model.get("target"));
+  // fov is kept in step both ways: set from Python (or the FoV box) it zooms the view, and zooming in the
+  // browser (wheel, +/- buttons) writes the new fov back, rounded to 1e-5 deg. The tolerance stops the loop.
+  const zoomView = () => {
+    const fov = model.get("fov");
+    if (Math.abs(aladin.getFov()[0] - fov) > 1e-4 * fov) aladin.setFoV(fov);
   };
+  aladin.on("zoomChanged", (fov) => {
+    const rounded = Math.round(fov * 1e5) / 1e5;
+    if (rounded !== model.get("fov")) {
+      model.set("fov", rounded);
+      model.save_changes();
+    }
+  });
+  const showReticle = () => aladin.showReticle(model.get("show_reticle"));
   const onMessage = (msg) => {
     if (msg.event === "reload") addLayers();
   };
@@ -381,18 +444,22 @@ async function render({ model, el }) {
   model.on("change:channels", updateLayers);
   model.on("change:stretch", updateLayers);
   model.on("change:target", moveView);
-  model.on("change:fov", moveView);
+  model.on("change:fov", zoomView);
+  model.on("change:show_reticle", showReticle);
   model.on("msg:custom", onMessage);
   model.on("change:footprints", drawFootprints);
   model.on("change:show_footprints", showFootprints);
+  model.on("change:show_spring_footprints", showFootprints);
   return () => {
     model.off("change:channels", updateLayers);
     model.off("change:stretch", updateLayers);
     model.off("change:target", moveView);
-    model.off("change:fov", moveView);
+    model.off("change:fov", zoomView);
+    model.off("change:show_reticle", showReticle);
     model.off("msg:custom", onMessage);
     model.off("change:footprints", drawFootprints);
     model.off("change:show_footprints", showFootprints);
+    model.off("change:show_spring_footprints", showFootprints);
   };
 }
 
@@ -409,13 +476,15 @@ class RGBAladin(anywidget.AnyWidget):
     channels = traitlets.List().tag(sync=True)
     stretch = traitlets.Unicode("asinh").tag(sync=True)
     target = traitlets.Unicode().tag(sync=True)
-    fov = traitlets.Float(1.0).tag(sync=True)
+    fov = traitlets.Float(1.0).tag(sync=True)   # degrees across; also updated when you zoom in the browser
     height = traitlets.Int(700).tag(sync=True)
     loaded = traitlets.Dict().tag(sync=True)   # layer: HiPS URL, filled in by the browser
-    # One dict per field: name, ra, dec, color, line_width, chips (lists of [ra, dec] corners).
-    # Assign a new list to change it.
+    # One dict per field: season ("autumn" or "spring"), name, ra, dec, color, line_width, chips (lists of
+    # [ra, dec] corners). Assign a new list to change it.
     footprints = traitlets.List().tag(sync=True)
-    show_footprints = traitlets.Bool(True).tag(sync=True)
+    show_footprints = traitlets.Bool(True).tag(sync=True)           # autumn season
+    show_spring_footprints = traitlets.Bool(False).tag(sync=True)   # spring season
+    show_reticle = traitlets.Bool(True).tag(sync=True)              # the crosshair at the view center
 
     def reload(self):
         """Add the layers again (if view.loaded is missing a layer or shows another survey)."""
@@ -448,11 +517,20 @@ def channel_controls(view):
     stretch = ipywidgets.Dropdown(options=["asinh", "linear", "sqrt", "log", "pow2"], description="stretch",
                                   layout={"width": "180px"})
     ipywidgets.link((view, "stretch"), (stretch, "value"))
-    bottom = [stretch]
-    if view.footprints:
-        show_fp = ipywidgets.Checkbox(description="GBTDS autumn footprints", indent=False)
-        ipywidgets.link((view, "show_footprints"), (show_fp, "value"))
-        bottom.append(show_fp)
+    # Field of view in degrees: type a value and press Enter (also follows zooming in the browser)
+    fov = ipywidgets.BoundedFloatText(value=view.fov, min=1e-4, max=180, step=0.05, description="FoV (deg)",
+                                      layout={"width": "180px"})
+    ipywidgets.link((view, "fov"), (fov, "value"))
+    reticle = ipywidgets.Checkbox(description="crosshair", indent=False, layout={"width": "110px"})
+    ipywidgets.link((view, "show_reticle"), (reticle, "value"))
+    bottom = [stretch, fov, reticle]
+    seasons = {f.get("season", "autumn") for f in view.footprints}
+    for season, trait in (("autumn", "show_footprints"), ("spring", "show_spring_footprints")):
+        if season in seasons:
+            show_fp = ipywidgets.Checkbox(description=f"GBTDS {season} footprints", indent=False,
+                                          layout={"width": "220px"})
+            ipywidgets.link((view, trait), (show_fp, "value"))
+            bottom.append(show_fp)
     return ipywidgets.VBox([*rows, ipywidgets.HBox(bottom)])
 
 
@@ -463,7 +541,8 @@ def channel_controls(view):
 def show_mosaic(balance="rainbow", target=TARGET, fov=1.0, height=700, stretch="asinh", cuts=None,
                 sky_percentile=25, white=15, n_sky_tiles=20, mean_order=5,
                 show_footprints=True, fields=None, pa=GBTDS_PA, footprint_color="white", footprint_width=0.5,
-                hips_s3=HIPS_S3, notebook_base=None):
+                show_spring_footprints=False, spring_fields=None, spring_pa=GBTDS_PA_SPRING,
+                spring_footprint_color="cyan", hips_dir=HIPS_DIR, notebook_base=None):
     """Show the color mosaic in Aladin Lite with its controls, and return the view.
 
     balance          name in BALANCES, or a dict filter -> (red, green, blue) weight
@@ -472,34 +551,38 @@ def show_mosaic(balance="rainbow", target=TARGET, fov=1.0, height=700, stretch="
     stretch          asinh, linear, sqrt, log or pow2
     cuts             filter: (min, max) to use instead of the starting cuts, e.g. {"f062": (1.15, 40)}
     sky_percentile, white, n_sky_tiles, mean_order   how the starting cuts are found (see starting_cuts)
-    show_footprints  False skips pySIAF and the GBTDS overlay entirely
-    fields, pa       GBTDS fields {name: (l, b)} and roll; default GBTDS_FIELDS and GBTDS_PA
-    footprint_color, footprint_width   outline color and line width in screen pixels
-    hips_s3          S3 prefix holding <filter>/hips
+    show_footprints  show the GBTDS autumn footprints at first
+    show_spring_footprints   show the GBTDS spring footprints at first. If either is True, both seasons are
+                     worked out and each gets a checkbox; if both are False, pySIAF and the overlays are skipped
+    fields, pa       autumn GBTDS fields {name: (l, b)} and roll; default GBTDS_FIELDS and GBTDS_PA
+    spring_fields, spring_pa   the same for spring; default GBTDS_FIELDS_SPRING and GBTDS_PA_SPRING
+    footprint_color, spring_footprint_color, footprint_width   outline colors and line width in screen pixels
+    hips_dir         directory (or s3:// prefix) holding <filter>/hips
     notebook_base    None: taken from JUPYTERHUB_SERVICE_PREFIX, e.g. /user/<name>/
 
     Assign the result (view = show_mosaic(...)) so the viewer is not shown twice. Afterwards:
-    view.target, view.fov, view.stretch, view.show_footprints move or change it; view.loaded lists the layers
+    view.target, view.fov, view.stretch, view.show_footprints, view.show_spring_footprints,
+    view.show_reticle move or change it; view.loaded lists the layers
     the browser has loaded; view.reload() adds them again; view.current_cuts() gives the cuts set with the sliders.
     """
     weights = BALANCES[balance] if isinstance(balance, str) else balance
     # filter: color of its layer. The first one is the base layer, the others are added on top.
     colors = balance_colors(weights)
-    store = s3_hips(hips_s3)
+    store = hips_store(hips_dir)
 
-    print("HiPS in", hips_s3)
+    print("HiPS in", hips_dir)
     properties = read_all_properties(store, colors)
     for filt, props in properties.items():
         print(f"  {filt} {colors[filt]} {props['creator_did']} order {props['hips_order']} "
               f"{props['hips_tile_format']}")
 
-    print("Starting cuts (the first call reads tiles from S3 and takes a minute or two)")
+    print("Starting cuts (the first call reads tiles and can take a minute or two)")
     all_cuts = starting_cuts(store, properties, sky_percentile, white, n_sky_tiles, mean_order)
     all_cuts.update(cuts or {})
     for filt, (low, high) in all_cuts.items():
         print(f"  {filt}: cuts {low:.3g} .. {high:.3g}")
 
-    port = tile_server_port(hips_s3)
+    port = tile_server_port(hips_dir)
     # Checked from the kernel itself; the browser goes through the proxy instead
     status = {filt: requests.get(f"http://127.0.0.1:{port}/{filt}/hips/properties", timeout=10).status_code
               for filt in colors}
@@ -507,9 +590,11 @@ def show_mosaic(balance="rainbow", target=TARGET, fov=1.0, height=700, stretch="
     hips_urls = proxy_urls(port, colors, notebook_base)
 
     footprints = []
-    if show_footprints:
-        print("GBTDS autumn footprints")
-        footprints = gbtds_footprints(fields, pa, footprint_color, footprint_width)
+    if show_footprints or show_spring_footprints:
+        print("GBTDS footprints")
+        footprints = (gbtds_footprints(fields, pa, footprint_color, footprint_width, "autumn")
+                      + gbtds_footprints(GBTDS_FIELDS_SPRING if spring_fields is None else spring_fields,
+                                         spring_pa, spring_footprint_color, footprint_width, "spring"))
 
     view = RGBAladin(
         channels=[
@@ -518,6 +603,7 @@ def show_mosaic(balance="rainbow", target=TARGET, fov=1.0, height=700, stretch="
             for filt, color in colors.items()
         ],
         stretch=stretch, target=target, fov=fov, height=height, footprints=footprints,
+        show_footprints=show_footprints, show_spring_footprints=show_spring_footprints,
     )
     display(ipywidgets.VBox([channel_controls(view), view]))
     return view
