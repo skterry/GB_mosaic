@@ -7,8 +7,8 @@ The processing behind mosaic_rgb_nexus.ipynb. Put this file in the same director
 
 Nothing is regenerated. The six single-filter HiPS made by the mosaic_f*_all_detectors.ipynb notebooks are
 loaded as separate Aladin Lite image layers. Each layer is drawn in one color, and the browser adds the layers
-together. The HiPS are stored on the Nexus under HIPS_DIR (an s3:// prefix also works, read with boto3). The
-kernel reads the tiles and passes them to the browser through a small web server behind the Nexus
+together. The HiPS are stored in S3 at HIPS_DIR. The Nexus does not mount that bucket (on the HPC it is
+/mnt/roman-science), so the kernel reads the tiles with boto3 (a plain directory also works) and passes them to the browser through a small web server behind the Nexus
 jupyter-server-proxy.
 
 show_mosaic does four things:
@@ -46,8 +46,9 @@ except ImportError:
 # Defaults (each can be overridden with a show_mosaic keyword)
 # ---------------------------------------------------------------------------------------------------------------
 
-# Holds <filter>/hips for each filter (f062 ... f213): a directory on the Nexus, or an s3://bucket/prefix
-HIPS_DIR = "/mnt/roman-science/rges-pit/mosaic/bulge_tiles"
+# Holds <filter>/hips for each filter (f062 ... f213): an s3://bucket/prefix, or a directory.
+# The HPC mounts this bucket at /mnt/roman-science, but the Nexus notebook server does not.
+HIPS_DIR = "s3://roman-science/rges-pit/mosaic/bulge_tiles"
 
 # Color balance: filter -> (red, green, blue) weight, bluest filter first. Each column is scaled
 # so it sums to 1 over the filters, so a source with the mosaic's average color comes out white.
@@ -557,7 +558,7 @@ def show_mosaic(balance="rainbow", target=TARGET, fov=1.0, height=700, stretch="
     fields, pa       autumn GBTDS fields {name: (l, b)} and roll; default GBTDS_FIELDS and GBTDS_PA
     spring_fields, spring_pa   the same for spring; default GBTDS_FIELDS_SPRING and GBTDS_PA_SPRING
     footprint_color, spring_footprint_color, footprint_width   outline colors and line width in screen pixels
-    hips_dir         directory (or s3:// prefix) holding <filter>/hips
+    hips_dir         s3:// prefix (or directory) holding <filter>/hips
     notebook_base    None: taken from JUPYTERHUB_SERVICE_PREFIX, e.g. /user/<name>/
 
     Assign the result (view = show_mosaic(...)) so the viewer is not shown twice. Afterwards:
